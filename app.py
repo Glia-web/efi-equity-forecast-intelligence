@@ -127,15 +127,26 @@ with t2:
     st.subheader(f"Experimental {selected_horizon} forecasts")
     st.caption("Models: Random Forest + HistGradientBoosting + Ridge ensemble. A separate Random Forest classifier estimates the probability of a positive return. Probability outputs are not yet calibrated.")
     @st.cache_data(ttl=21600, show_spinner=False)
-    def run_research(prices, benchmark_series, ticker_region_map):
-        panel = build_feature_panel(prices, benchmark_series, ticker_region_map)
-        if panel.empty:
-            return {}, {}
-        forecasts, evaluations = {}, {}
-        for h in ("6M", "12M"):
-            forecasts[h], evaluations[h] = fit_forecast(panel, h)
-        return forecasts, evaluations
-    forecast_rows, evaluations = run_research(price_data, benchmark_data, TICKER_REGION)
+def run_research(prices, benchmark_series, ticker_region_map):
+    panel = build_feature_panel(
+        prices, benchmark_series, ticker_region_map
+    )
+
+    if panel.empty:
+        return {}, {}, {}
+
+    forecasts = {}
+    evaluations = {}
+    walk_forward = {}
+
+    for h in ("6M", "12M"):
+        forecasts[h], evaluations[h] = fit_forecast(panel, h)
+        walk_forward[h] = walk_forward_evaluate(panel, h)
+
+    return forecasts, evaluations, walk_forward
+    forecast_rows, evaluations, walk_forward_results = run_research(
+    price_data, benchmark_data, TICKER_REGION
+)
     forecast = forecast_rows.get(selected_horizon, pd.DataFrame())
     evaluation = evaluations.get(selected_horizon, {})
     if "error" in evaluation:
