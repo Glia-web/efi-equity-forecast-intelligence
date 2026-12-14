@@ -1,0 +1,71 @@
+EFI RELEASE 3 — APP INTEGRATION
+
+1. Upload efi_validation.py to the repository root, alongside app.py and efi_engine.py.
+
+2. In app.py, add this import beside the existing efi_engine import:
+
+from efi_validation import walk_forward_evaluate
+
+3. In the `with t2:` Forecast research section, immediately after:
+
+    forecast_rows, evaluations = run_research(price_data, benchmark_data, TICKER_REGION)
+
+add:
+
+    walk_forward = walk_forward_evaluate(
+        build_feature_panel(price_data, benchmark_data, TICKER_REGION),
+        selected_horizon,
+    )
+
+    st.subheader("Repeated walk-forward validation")
+    if "error" in walk_forward:
+        st.warning(walk_forward["error"])
+    else:
+        st.caption(
+            f"{walk_forward['folds']} chronological test folds; "
+            f"{walk_forward['observations']:,} stock-month observations; "
+            f"test periods from {walk_forward['first_test_date']} "
+            f"to {walk_forward['last_test_date']}. Each fold excludes training labels "
+            "that overlap its test period."
+        )
+        w1, w2, w3, w4 = st.columns(4)
+        w1.metric("Walk-forward directional accuracy", f"{walk_forward['model_directional_accuracy_pct']:.1f}%")
+        w2.metric("Model MAE", f"{walk_forward['model_mae_pp']:.2f} pp")
+        w3.metric("Zero-return baseline MAE", f"{walk_forward['zero_baseline_mae_pp']:.2f} pp")
+        w4.metric("MAE improvement vs zero", f"{walk_forward['mae_improvement_vs_zero_pct']:+.1f}%")
+
+        comparison = pd.DataFrame([
+            {"Method": "EFI ensemble", "MAE (pp)": walk_forward["model_mae_pp"],
+             "Directional accuracy (%)": walk_forward["model_directional_accuracy_pct"],
+             "Brier score": walk_forward["model_brier_score"]},
+            {"Method": "Zero-return baseline", "MAE (pp)": walk_forward["zero_baseline_mae_pp"],
+             "Directional accuracy (%)": None, "Brier score": None},
+            {"Method": "Historical-mean baseline", "MAE (pp)": walk_forward["historical_mean_baseline_mae_pp"],
+             "Directional accuracy (%)": None, "Brier score": None},
+            {"Method": "12M momentum direction", "MAE (pp)": None,
+             "Directional accuracy (%)": walk_forward["momentum_directional_accuracy_pct"],
+             "Brier score": None},
+            {"Method": "Majority-class baseline", "MAE (pp)": None,
+             "Directional accuracy (%)": walk_forward["majority_directional_accuracy_pct"],
+             "Brier score": walk_forward["majority_brier_score"]},
+        ])
+        st.dataframe(comparison, use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(walk_forward["fold_detail"]), use_container_width=True, hide_index=True)
+        st.caption(
+            "The classifier probabilities remain uncalibrated. The Brier score is shown "
+            "against a constant majority-rate baseline; this is a diagnostic, not proof "
+            "that probabilities are reliable."
+        )
+
+4. Commit both changes to a new branch, not directly to main. Use the commit message:
+   Add repeated walk-forward validation and benchmark comparisons
+
+5. Let Streamlit redeploy, then open Forecast research and check the new section.
+   Do not treat the dashboard as validated until at least three folds appear and EFI
+   beats the simple baselines on out-of-sample results.
+
+IMPORTANT
+The GitHub connection available in this session can read the repository but GitHub
+rejected branch creation with HTTP 403 (resource not accessible by integration).
+No repository files were changed and no deployment was triggered. The helper file
+was syntax-checked locally; it has not yet been run against the live market dataset.
