@@ -6,112 +6,182 @@ import plotly.express as px
 import streamlit as st
 import yfinance as yf
 
+from universe import UNIVERSE, BENCHMARKS, TICKER_REGION
+from efi_engine import build_feature_panel, fit_forecast
+
 st.set_page_config(page_title="EFI | Equity Forecast Intelligence", page_icon="📈", layout="wide")
 st.title("EFI — Equity Forecast Intelligence")
-st.caption("US and European equity research | Free-data edition")
-st.warning("Research prototype. Yahoo Finance data may be delayed or incomplete. This release reports historical statistics, not predictions of future returns.")
+st.caption("US and European equity research | Free-data edition | Experimental forecasting")
+st.warning("Model outputs are experimental statistical estimates, not reliable predictions or investment recommendations. Free market data may be delayed, incomplete or revised.")
 
-UNIVERSE = {
-    "United States": ["AAPL","MSFT","NVDA","AMZN","GOOGL","META","BRK-B","JPM","LLY","AVGO","COST","XOM","V","WMT","ORCL"],
-    "Europe": ["ASML.AS","SAP.DE","SIE.DE","MC.PA","OR.PA","AIR.PA","AZN.L","SHEL.L","HSBA.L","NESN.SW","NOVO-B.CO","SAN.MC","RACE.MI","SU.PA","DTE.DE"]
-}
 with st.sidebar:
     st.header("Research controls")
     markets = st.multiselect("Markets", list(UNIVERSE), default=list(UNIVERSE))
-    period = st.selectbox("Historical data", ["5y","10y"])
+    period = st.selectbox("Historical data", ["5y", "10y"], index=1)
     extra = st.text_area("Additional tickers (one per line)", placeholder="AMD\nBMW.DE")
-    if st.button("Refresh data now"):
+    selected_horizon = st.radio("Forecast horizon", ["6M", "12M"], horizontal=True)
+    refresh = st.button("Refresh data now")
+    if refresh:
         st.cache_data.clear()
 
-tickers = [t for m in markets for t in UNIVERSE[m]]
-tickers += [x.strip().upper() for x in extra.splitlines() if x.strip()]
-tickers = list(dict.fromkeys(tickers))
+tickers = list(dict.fromkeys([t for m in markets for t in UNIVERSE[m]] + [x.strip().upper() for x in extra.splitlines() if x.strip()]))
 if not tickers:
     st.info("Select a market or enter a ticker.")
     st.stop()
 
-@st.cache_data(ttl=900, show_spinner=False)
-def fetch(symbols, period):
+benchmark_symbols = list(BENCHMARKS.values())
+all_symbols = list(dict.fromkeys(tickers + benchmark_symbols))
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def download_history(symbols, period):
     raw = yf.download(list(symbols), period=period, interval="1d", auto_adjust=True,
                       group_by="ticker", progress=False, threads=False)
-    out = {}
+    result = {}
     if raw is None or raw.empty:
-        return out
+        return result
     if isinstance(raw.columns, pd.MultiIndex):
-        for s in symbols:
-            if s in raw.columns.get_level_values(0):
-                f = raw[s].dropna(subset=["Close"])
-                if not f.empty:
-                    out[s] = f
+        top = raw.columns.get_level_values(0)
+        for symbol in symbols:
+            if symbol in top:
+                frame = raw[symbol].copy()
+                if "Close" in frame:
+                    frame = frame.dropna(subset=["Close"])
+                    if not frame.empty:
+                        result[symbol] = frame
     elif len(symbols) == 1 and "Close" in raw:
-        out[symbols[0]] = raw.dropna(subset=["Close"])
-    return out
+        result[symbols[0]] = raw.dropna(subset=["Close"])
+    return result
 
-with st.spinner("Retrieving latest available daily prices..."):
-    histories = fetch(tuple(tickers), period)
-if not histories:
-    st.error("No price data returned. The free source may be temporarily unavailable or rate-limited. Try again later.")
+with st.spinner("Downloading adjusted daily prices and building the research panel..."):
+    histories = download_history(tuple(all_symbols), period)
+price_data = {t: histories[t] for t in tickers if t in histories}
+benchmark_data = {}
+for region, symbol in BENCHMARKS.items():
+    if symbol in histories:
+        benchmark_data[region] = histories[symbol]["Close"].dropna()
+if not price_data:
+    st.error("No equity prices returned. The free data provider may be temporarily unavailable or rate-limited.")
     st.stop()
 
 rows = []
-for ticker, frame in histories.items():
+for ticker, frame in price_data.items():
     close = frame["Close"].dropna()
     if len(close) < 2:
         continue
     daily = close.pct_change().dropna()
+    region = TICKER_REGION.get(ticker, "Custom")
+    benchmark = benchmark_data.get(region)
+    benchmark_return = np.nan
+    if benchmark is not None and not benchmark.empty:
+        aligned = benchmark.reindex(close.index).ffill().dropna()
+        if len(aligned) > 1:
+            benchmark_return = (aligned.iloc[-1] / aligned.iloc[max(0, len(aligned)-127)] - 1) * 100
     rows.append({
-        "Ticker": ticker,
-        "Latest adjusted close": float(close.iloc[-1]),
+        "Ticker": ticker, "Region": region, "Latest adjusted close": float(close.iloc[-1]),
         "Daily change %": (float(close.iloc[-1] / close.iloc[-2]) - 1) * 100,
         "Trailing 6M return %": (float(close.iloc[-1] / close.iloc[max(0, len(close)-127)]) - 1) * 100,
         "Trailing 12M return %": (float(close.iloc[-1] / close.iloc[max(0, len(close)-253)]) - 1) * 100,
         "Annualised historical volatility %": float(daily.tail(252).std() * np.sqrt(252) * 100),
         "Distance from 52-week high %": (float(close.iloc[-1] / close.tail(252).max()) - 1) * 100,
-        "Price date": close.index[-1].date().isoformat()
+        "Price date": close.index[-1].date().isoformat(),
+        "6M benchmark return %": benchmark_return
     })
 stats = pd.DataFrame(rows)
 if stats.empty:
     st.error("Insufficient history to calculate statistics.")
     st.stop()
 
-a,b,c,d = st.columns(4)
-a.metric("Companies with data", len(stats))
-best6 = stats.sort_values("Trailing 6M return %", ascending=False).iloc[0]
-best12 = stats.sort_values("Trailing 12M return %", ascending=False).iloc[0]
-b.metric("Best trailing 6M", best6["Ticker"], f'{best6["Trailing 6M return %"]:+.2f}%')
-c.metric("Best trailing 12M", best12["Ticker"], f'{best12["Trailing 12M return %"]:+.2f}%')
-d.metric("Latest price date", stats["Price date"].max())
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Companies with data", len(stats))
+m2.metric("Best trailing 6M", stats.loc[stats["Trailing 6M return %"].idxmax(), "Ticker"], f'{stats["Trailing 6M return %"].max():+.2f}%')
+m3.metric("Best trailing 12M", stats.loc[stats["Trailing 12M return %"].idxmax(), "Ticker"], f'{stats["Trailing 12M return %"].max():+.2f}%')
+m4.metric("Latest price date", stats["Price date"].max())
 
-t1,t2,t3 = st.tabs(["Market overview","Company analysis","Methodology & sources"])
+t1, t2, t3, t4 = st.tabs(["Market overview", "Forecast research", "Company analysis", "Methodology & sources"])
 with t1:
-    metric = st.selectbox("Rank by", ["Trailing 6M return %","Trailing 12M return %","Daily change %","Annualised historical volatility %","Distance from 52-week high %"])
+    st.subheader("Market overview")
+    metric = st.selectbox("Rank historical performance by", ["Trailing 6M return %", "Trailing 12M return %", "Daily change %", "Annualised historical volatility %", "Distance from 52-week high %"])
     ranked = stats.sort_values(metric, ascending=False)
     st.dataframe(ranked, use_container_width=True, hide_index=True)
-    st.download_button("Download statistics CSV", stats.to_csv(index=False).encode(), "efi_market_statistics.csv", "text/csv")
-    st.plotly_chart(px.bar(ranked.head(25), x="Ticker", y=metric, title=f"Top 25 by {metric}"), use_container_width=True)
+    st.download_button("Download market statistics CSV", stats.to_csv(index=False).encode(), "efi_market_statistics.csv", "text/csv")
+    st.plotly_chart(px.bar(ranked.head(25), x="Ticker", y=metric, color="Region", title=f"Top 25 by {metric}"), use_container_width=True)
+    st.subheader("Latest scheduled market snapshot")
+    try:
+        snapshot = pd.read_csv("data/daily_snapshot.csv")
+        if not snapshot.empty:
+            st.caption("GitHub Actions daily snapshot. Scheduled for 09:00 Malta time; the first snapshot appears after the workflow's first successful run.")
+            st.dataframe(snapshot.sort_values("ticker"), use_container_width=True, hide_index=True)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        st.info("The scheduled daily snapshot has not been generated yet. It will appear after the first successful GitHub Actions run.")
+    st.subheader("Benchmark context")
+    benchmark_rows = []
+    for region, symbol in BENCHMARKS.items():
+        if symbol in histories:
+            close = histories[symbol]["Close"].dropna()
+            if len(close) > 127:
+                benchmark_rows.append({"Market": region, "Benchmark": symbol, "6M return %": (close.iloc[-1]/close.iloc[-127]-1)*100, "12M return %": (close.iloc[-1]/close.iloc[-253]-1)*100 if len(close)>253 else np.nan, "Latest date": close.index[-1].date().isoformat()})
+    if benchmark_rows:
+        st.dataframe(pd.DataFrame(benchmark_rows), use_container_width=True, hide_index=True)
+
 with t2:
-    ticker = st.selectbox("Select company", list(histories))
-    frame = histories[ticker]
+    st.subheader(f"Experimental {selected_horizon} forecasts")
+    st.caption("Models: Random Forest + HistGradientBoosting + Ridge ensemble. A separate Random Forest classifier estimates the probability of a positive return. Probability outputs are not yet calibrated.")
+    @st.cache_data(ttl=21600, show_spinner=False)
+    def run_research(prices, benchmark_series, ticker_region_map):
+        panel = build_feature_panel(prices, benchmark_series, ticker_region_map)
+        if panel.empty:
+            return {}, {}
+        forecasts, evaluations = {}, {}
+        for h in ("6M", "12M"):
+            forecasts[h], evaluations[h] = fit_forecast(panel, h)
+        return forecasts, evaluations
+    forecast_rows, evaluations = run_research(price_data, benchmark_data, TICKER_REGION)
+    forecast = forecast_rows.get(selected_horizon, pd.DataFrame())
+    evaluation = evaluations.get(selected_horizon, {})
+    if "error" in evaluation:
+        st.warning(evaluation["error"])
+    elif not forecast.empty:
+        e1,e2,e3,e4 = st.columns(4)
+        e1.metric("Holdout directional accuracy", f'{evaluation["directional_accuracy"]*100:.1f}%')
+        e2.metric("Holdout MAE", f'{evaluation["mae"]*100:.2f} pp')
+        e3.metric("Holdout Brier score", f'{evaluation["probability_brier_score"]:.3f}')
+        e4.metric("Holdout start", evaluation["holdout_start"])
+        st.caption(f'Chronological holdout: {evaluation["test_rows"]:,} stock-month observations; training set excludes the horizon-length period immediately before the holdout. Zero-return baseline MAE: {evaluation["baseline_zero_mae"]*100:.2f} percentage points.')
+        forecast = forecast.sort_values("Risk-adjusted score", ascending=False)
+        st.dataframe(forecast, use_container_width=True, hide_index=True)
+        st.download_button(f"Download {selected_horizon} forecast CSV", forecast.to_csv(index=False).encode(), f"efi_forecast_{selected_horizon.lower()}.csv", "text/csv")
+        st.plotly_chart(px.bar(forecast.head(20), x="Ticker", y="Expected return %", color="Region", title=f"Model-estimated {selected_horizon} returns — not guarantees"), use_container_width=True)
+        st.warning("Forecasts are experimental. The holdout is a single historical period, and model probabilities are uncalibrated. Do not interpret these values as dependable odds or expected investment outcomes.")
+    else:
+        st.info("The model needs more usable history. Try selecting 10 years of data and both markets.")
+
+with t3:
+    ticker = st.selectbox("Select company", list(price_data))
+    frame = price_data[ticker]
     chart = frame["Close"].dropna().rename("Adjusted close").reset_index()
     st.plotly_chart(px.line(chart, x=chart.columns[0], y="Adjusted close", title=f"{ticker} adjusted daily closing price"), use_container_width=True)
     row = stats[stats.Ticker == ticker].iloc[0]
-    x,y,z = st.columns(3)
-    x.metric("Trailing 6M", f'{row["Trailing 6M return %"]:+.2f}%')
-    y.metric("Trailing 12M", f'{row["Trailing 12M return %"]:+.2f}%')
-    z.metric("Annualised volatility", f'{row["Annualised historical volatility %"]:.2f}%')
-    st.caption(f'Latest observation: {row["Price date"]}. Price is in the listing currency; no FX conversion is applied.')
-with t3:
-    st.subheader("Forward forecasting is not enabled yet")
-    st.write("The 6- and 12-month figures are trailing historical returns, not forecasts. Forward estimates will be added only after point-in-time data controls, walk-forward testing and probability calibration.")
+    c1,c2,c3 = st.columns(3)
+    c1.metric("Trailing 6M", f'{row["Trailing 6M return %"]:+.2f}%')
+    c2.metric("Trailing 12M", f'{row["Trailing 12M return %"]:+.2f}%')
+    c3.metric("Annualised volatility", f'{row["Annualised historical volatility %"]:.2f}%')
+    st.caption(f'Latest observation: {row["Price date"]}. Price is shown in the listing currency. No FX conversion is applied.')
+
+with t4:
+    st.subheader("Data and model design")
     st.markdown("""
-    Planned free sources:
-    - Yahoo Finance via yfinance: historical prices (unofficial interface)
-    - SEC EDGAR: https://www.sec.gov/edgar
-    - ECB Data Portal: https://data.ecb.europa.eu/
-    - Eurostat: https://ec.europa.eu/eurostat/
-    - FRED: https://fred.stlouisfed.org/
-    - Kenneth French Data Library: https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html
+    **Free price data:** Yahoo Finance via `yfinance` (unofficial interface; not an exchange-authorised feed).
+
+    **Benchmarks:** S&P 500 (`^GSPC`) for US equities and EURO STOXX 50 (`^STOXX50E`) as a European large-cap proxy. These are not perfectly matched broad-market benchmarks.
+
+    **Features:** 1/3/6/12-month momentum, realised volatility, drawdown, price-to-moving-average ratios, benchmark-relative momentum and rolling beta.
+
+    **Validation:** chronological holdout with a purge equal to the forecast horizon. Metrics include MAE, RMSE, directional accuracy and Brier score. This is a first validation layer, not a full rolling walk-forward study.
+
+    **Limitations:** curated rather than exhaustive universe; no survivorship-bias-free historical constituents; no point-in-time fundamentals; no transaction costs, dividends tax, FX conversion or corporate-action audit; classifier probabilities are not calibrated; model risk remains material.
     """)
-    st.caption("Free data can be delayed, incomplete, rate-limited or revised. This is a research tool, not a trading system.")
+    st.markdown("**Additional free macro/fundamental sources for later releases:** [SEC EDGAR](https://www.sec.gov/edgar), [ECB Data Portal](https://data.ecb.europa.eu/), [Eurostat](https://ec.europa.eu/eurostat/), [FRED](https://fred.stlouisfed.org/), [Kenneth French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html).")
+    st.caption("EFI is a research and statistical testing platform, not a trading system or investment advice.")
+
 st.divider()
-st.caption("EFI | Free-data prototype | " + datetime.now(ZoneInfo("Europe/Malta")).strftime("%d %b %Y %H:%M Malta time"))
+st.caption("EFI | " + datetime.now(ZoneInfo("Europe/Malta")).strftime("%d %b %Y %H:%M Malta time") + " | Free-data research release")
