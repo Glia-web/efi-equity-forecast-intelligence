@@ -166,6 +166,28 @@ def run_research(prices, benchmark_series, ticker_region_map):
     else:
         st.info("The model needs more usable history. Try selecting 10 years of data and both markets.")
 
+with st.expander("Walk-forward validation results", expanded=True):
+    wf = walk_forward_results.get(selected_horizon, {})
+    if "error" in wf:
+        st.warning(wf["error"])
+    elif wf:
+        st.subheader("Out-of-sample validation")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Validation folds", wf["folds"])
+        m2.metric("Observations", wf["observations"])
+        m3.metric("Directional accuracy", f'{wf["model_directional_accuracy_pct"]:.1f}%')
+        m4.metric("Model MAE", f'{wf["model_mae_pp"]:.2f} pp')
+        st.caption(
+            f'Model baseline MAE: {wf["zero_baseline_mae_pp"]:.2f} pp | '
+            f'Historical mean MAE: {wf["historical_mean_baseline_mae_pp"]:.2f} pp'
+        )
+        st.metric(
+            "MAE improvement vs zero baseline",
+            f'{wf["mae_improvement_vs_zero_pct"]:.1f}%'
+        )
+        st.dataframe(pd.DataFrame(wf["fold_detail"]), use_container_width=True)
+    else:
+        st.info("No walk-forward validation results available.")
 with t3:
     ticker = st.selectbox("Select company", list(price_data))
     frame = price_data[ticker]
